@@ -22,6 +22,9 @@ from nucleo.campeonatos import (PADRAO_PILOTOS_POR_CHAVE, PilotoCamp, Regulament
                                 ranking_geral, validar_espectro)
 from nucleo.relogio import MonitorDrift, agora_epoch_us, agora_monotonic_us
 from nucleo.ring_buffer import RingBuffer
+from nucleo.voz import (PREFIXO_PIPER, dir_vozes, instalar_modelo_neural,
+                        listar_modelos_neural, piper_disponivel,
+                        remover_modelo_neural)
 from sync import CtadClient, ErroAuth, Sincronizador
 from sync.sincronizador import gerar_resumo
 from caminhos import dir_dados
@@ -2061,6 +2064,50 @@ class EstadoApp:
         return {"ativo": self.som.ativo, "frases": self.som.frases_publicas(),
                 "audios": self.som.audios_publicos(),
                 "opcoes": self._cfg_som(), **base}
+
+    # ----- vozes neurais offline (Piper) -----
+    def vozes_info(self) -> Dict:
+        """Catálogo curado + modelos já instalados (sem tocar no TTS)."""
+        return {"piper_disponivel": piper_disponivel(),
+                "modelos": listar_modelos_neural()}
+
+    def instalar_voz_neural(self, modelo: str) -> Dict:
+        """Baixa um modelo e passa a usá-lo; a lista de vozes é recontada."""
+        resultado = instalar_modelo_neural(modelo)
+        voz_id = PREFIXO_PIPER + resultado["caminho"]
+        cfg = carregar_config()
+        som_cfg = cfg.get("som") or {}
+        som_cfg["voz"] = voz_id
+        cfg["som"] = som_cfg
+        salvar_config(cfg)
+        self.config = cfg
+        loc = self.som.locutor
+        if loc:
+            loc.recarregar_vozes()
+            loc.definir_voz(voz_id)
+        # publicar() mexe nas filas asyncio: quem chamou (API) publica no loop.
+        return resultado
+
+    def remover_voz_neural(self, modelo: str) -> Dict:
+        """Remove um modelo e, se era o escolhido, volta para voz do Windows."""
+        resultado = remover_modelo_neural(modelo)
+        alvo = os.path.normcase(os.path.abspath(
+            os.path.join(dir_vozes(), resultado["modelo"] + ".onnx")))
+        cfg = carregar_config()
+        som_cfg = cfg.get("som") or {}
+        atual = str(som_cfg.get("voz") or "")
+        if atual.startswith(PREFIXO_PIPER):
+            caminho = atual[len(PREFIXO_PIPER):]
+            if os.path.normcase(os.path.abspath(caminho)) == alvo:
+                som_cfg.pop("voz", None)
+                cfg["som"] = som_cfg
+                salvar_config(cfg)
+                self.config = cfg
+                loc = self.som.locutor
+                if loc:
+                    loc.recarregar_vozes()
+                    loc.definir_voz(None)
+        return resultado
 
     # ----- áudios gravados por frase (substituem a locução TTS) -----
     _EXTS_AUDIO = (".wav", ".mp3", ".ogg", ".m4a", ".wma", ".aac", ".flac")

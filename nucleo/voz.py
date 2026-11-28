@@ -21,11 +21,11 @@ from __future__ import annotations
 import glob
 import logging
 import os
-import queue
 import shutil
 import sys
 import tempfile
 import threading
+from collections import deque
 from typing import Dict, List, Optional
 
 log = logging.getLogger("kchrono.voz")
@@ -154,6 +154,8 @@ def _semear_modelos(destino: str):
     Só copia se a pasta de destino estiver sem nenhum modelo.
     """
     try:
+        if os.path.isfile(os.path.join(destino, MARCADOR_SEM_NEURAL)):
+            return
         if glob.glob(os.path.join(destino, "*.onnx")):
             return
     except OSError:
@@ -214,6 +216,130 @@ def listar_vozes_piper() -> List[Dict]:
                       "idiomas": idioma, "lcid": None, "arquivo": arq,
                       "qualidade": qualidade})
     return saida
+
+
+#: Catálogo curado de modelos Piper pt-BR. Só estes ids são aceitos pelo
+#: endpoint de download — nunca aceitamos uma URL do cliente (evita SSRF).
+MODELOS_NEURAL = {
+    "pt_BR-faber-medium": {
+        "rotulo": "Faber · português brasileiro (neural, média)",
+        "base": "https://huggingface.co/rhasspy/piper-voices/resolve/main/"
+                "pt/pt_BR/faber/medium/",
+        "tamanho": 63_221_984,
+    },
+}
+
+#: Depois de uma remoção explícita, o modelo NÃO pode ser semeado de volta na
+#: próxima listagem (senão o botão "remover" não teria efeito).
+MARCADOR_SEM_NEURAL = ".nao_semear_piper"
+
+
+def listar_modelos_neural() -> List[Dict]:
+    """Modelos baixáveis e já instalados em ``dados/vozes``."""
+    pasta = dir_vozes()
+    instalados = {os.path.splitext(os.path.basename(p))[0]
+                  for p in glob.glob(os.path.join(pasta, "*.onnx"))}
+    return [{"id": nome, "rotulo": info["rotulo"],
+             "instalado": nome in instalados,
+             "tamanho_mb": round(info["tamanho"] / 1_048_576, 1)}
+            for nome, info in MODELOS_NEURAL.items()]
+
+
+def _nome_modelo_seguro(modelo: str) -> str:
+    """Aceita ``id`` ou ``piper:<caminho>`` e devolve só o nome do arquivo."""
+    nome = str(modelo or "").strip()
+    if nome.startswith(PREFIXO_PIPER):
+        nome = nome[len(PREFIXO_PIPER):]
+    nome = os.path.basename(nome)
+    if nome.lower().endswith(".onnx"):
+        nome = nome[:-5]
+    if not nome or nome in (".", "..") or any(c in nome for c in "\\/:*?\"<>|"):
+        raise ValueError("modelo inválido")
+    return nome
+
+
+def _baixar_arquivo(url: str, destino: str):
+    """Download atômico para não deixar `.onnx` truncado em caso de falha."""
+    from urllib.request import Request, urlopen
+
+    parte = destino + ".part"
+    req = Request(url, headers={"User-Agent": "KChrono/1.2.20"})
+    try:
+        with urlopen(req, timeout=120) as resposta, open(parte, "wb") as fh:
+            while True:
+                bloco = resposta.read(1024 * 1024)
+                if not bloco:
+                    break
+                fh.write(bloco)
+        if os.path.getsize(parte) < 1024 * 1024:
+            raise ValueError("arquivo baixado está vazio ou incompleto")
+        os.replace(parte, destino)
+    except Exception:
+        try:
+            if os.path.isfile(parte):
+                os.remove(parte)
+        except OSError:
+            pass
+        raise
+
+
+def instalar_modelo_neural(modelo: str) -> Dict:
+    """Baixa um modelo Piper pt-BR (uma vez) e o deixa pronto para uso offline."""
+    nome = _nome_modelo_seguro(modelo)
+    info = MODELOS_NEURAL.get(nome)
+    if not info:
+        raise ValueError(f"modelo não disponível: {nome}")
+    if not piper_disponivel():
+        raise ValueError("pacote piper-tts não está instalado")
+    pasta = dir_vozes()
+    destino = os.path.join(pasta, nome + ".onnx")
+    config = destino + ".json"
+    if (os.path.isfile(destino) and os.path.getsize(destino) > 1024 * 1024
+            and os.path.isfile(config)):
+        return {"ok": True, "modelo": nome, "caminho": destino,
+                "ja_instalado": True}
+    try:
+        _baixar_arquivo(info["base"] + nome + ".onnx", destino)
+        _baixar_arquivo(info["base"] + nome + ".onnx.json", config)
+    except ValueError:
+        raise
+    except Exception as e:
+        log.warning("falha ao baixar voz neural %s: %s", nome, e)
+        raise ValueError(f"falha no download: {e}")
+    try:
+        marcador = os.path.join(pasta, MARCADOR_SEM_NEURAL)
+        if os.path.isfile(marcador):
+            os.remove(marcador)
+    except OSError:
+        pass
+    log.info("voz neural instalada: %s", destino)
+    return {"ok": True, "modelo": nome, "caminho": destino,
+            "ja_instalado": False}
+
+
+def remover_modelo_neural(modelo: str) -> Dict:
+    """Remove apenas um arquivo dentro da pasta de vozes do KChrono."""
+    nome = _nome_modelo_seguro(modelo)
+    pasta = os.path.realpath(dir_vozes())
+    destino = os.path.realpath(os.path.join(pasta, nome + ".onnx"))
+    if os.path.dirname(destino) != pasta:
+        raise ValueError("modelo fora da pasta de vozes")
+    removido = False
+    for arquivo in (destino, destino + ".json", destino + ".part"):
+        if os.path.isfile(arquivo):
+            try:
+                os.remove(arquivo)
+                removido = True
+            except OSError as e:
+                raise ValueError(f"não foi possível remover {arquivo}: {e}")
+    if removido:
+        try:
+            with open(os.path.join(pasta, MARCADOR_SEM_NEURAL), "w") as fh:
+                fh.write("removida pelo operador\n")
+        except OSError as e:
+            log.warning("não foi possível marcar a remoção da voz %s: %s", nome, e)
+    log.info("voz neural removida: %s", nome)
+    return {"ok": True, "modelo": nome, "removido": removido}
 
 
 def _tocar_pcm(pcm: bytes, sample_rate: int) -> bool:
@@ -318,12 +444,22 @@ class _BackendPiper:
 
     # ----- ajustes -----
     def definir_voz(self, voz_id: str) -> bool:
-        """Troca o modelo (recebe o id COM prefixo ``piper:``)."""
+        """Troca o modelo (recebe o id COM prefixo ``piper:``).
+
+        A interface reenvia a voz em cada auto-save de Voz & Som; recarregar o
+        `.onnx` toda vez travava a thread do locutor por segundos e aumentava
+        memória. Se já é o modelo atual, não faz nada.
+        """
         if not voz_id.startswith(PREFIXO_PIPER):
             return False
         caminho = voz_id[len(PREFIXO_PIPER):]
         if not os.path.isfile(caminho):
             return False
+        atual = getattr(self, "_caminho", "")
+        if (self._voz is not None and atual
+                and os.path.normcase(os.path.abspath(atual))
+                == os.path.normcase(os.path.abspath(caminho))):
+            return True
         from piper import PiperVoice
         try:
             self._voz = PiperVoice.load(caminho)
@@ -446,8 +582,59 @@ class _BackendPyttsx3:
         self._engine.runAndWait()
 
 
+class _FilaLocutor:
+    """Fila com prioridades: controle > fala urgente > fala informativa.
+
+    Uma única fila FIFO fazia uma leitura longa de posições ficar na frente da
+    leitura de uma volta/recorde. Com prioridades, o feedback importante nunca
+    espera atrás de anúncio informativo, e os informativos antigos são
+    descartados quando há acúmulo (evita delay e crescimento de memória).
+    """
+
+    def __init__(self, max_informativas: int = 4):
+        self._controle: deque = deque()
+        self._urgente: deque = deque()
+        self._normal: deque = deque()
+        self._max_normal = max(1, int(max_informativas))
+        self._cond = threading.Condition()
+
+    def put(self, item, prioridade: int = 1):
+        with self._cond:
+            if prioridade < 0:
+                self._controle.append(item)
+            elif prioridade == 0:
+                self._urgente.append(item)
+            else:
+                if len(self._normal) >= self._max_normal:
+                    # descarta a informação mais antiga — ela já está obsoleta
+                    self._normal.popleft()
+                self._normal.append(item)
+            self._cond.notify()
+
+    def get(self):
+        with self._cond:
+            while not (self._controle or self._urgente or self._normal):
+                self._cond.wait()
+            if self._controle:
+                return self._controle.popleft()
+            if self._urgente:
+                return self._urgente.popleft()
+            return self._normal.popleft()
+
+    def qsize(self) -> int:
+        with self._cond:
+            return len(self._controle) + len(self._urgente) + len(self._normal)
+
+    def limpar_falas(self) -> int:
+        with self._cond:
+            n = len(self._urgente) + len(self._normal)
+            self._urgente.clear()
+            self._normal.clear()
+            return n
+
+
 class Locutor:
-    """Fila thread-safe de falas/áudios; degrada para log se não houver TTS."""
+    """Fila priorizada de falas/áudios; degrada para log se não houver TTS."""
 
     def __init__(self, volume: float = 0.9, velocidade: int = 180,
                  preferir_pt: bool = True):
@@ -457,7 +644,7 @@ class Locutor:
         self.tts_ativo = False
         self._backend = None
         self._vozes: List[Dict] = []
-        self._fila: "queue.Queue" = queue.Queue()
+        self._fila = _FilaLocutor()
         self._pronto = threading.Event()
         self._temp = tempfile.mkdtemp(prefix="kchrono_tts_")
 
@@ -473,29 +660,32 @@ class Locutor:
                          name="kchrono-locutor").start()
 
     # ----- API -----
-    def falar(self, texto: str):
-        self._fila.put({"acao": "falar", "texto": texto})
+    def falar(self, texto: str, *, urgente: bool = True):
+        """Enfileira uma fala. Informativas podem ir com ``urgente=False``."""
+        self._fila.put({"acao": "falar", "texto": texto},
+                       0 if urgente else 1)
 
     def ouvir(self, texto: str):
         """Pré-escuta de uma frase exatamente como será falada."""
-        self.falar(texto)
+        self.falar(texto, urgente=True)
 
-    def tocar_audio(self, caminho: str):
-        """Toca um arquivo de áudio pela mesma fila (respeita a ordem)."""
-        self._fila.put({"acao": "audio", "caminho": caminho})
+    def tocar_audio(self, caminho: str, *, urgente: bool = True):
+        """Toca áudio gravado pela mesma fila (respeita a prioridade)."""
+        self._fila.put({"acao": "audio", "caminho": caminho},
+                       0 if urgente else 1)
 
     def definir_voz(self, voz_id: Optional[str]):
         # reflete a escolha na hora (status/botoes); a thread aplica no motor
         self.voz_id = voz_id or None
-        self._fila.put({"acao": "voz", "valor": self.voz_id})
+        self._fila.put({"acao": "voz", "valor": self.voz_id}, -1)
 
     def set_volume(self, valor: float):
         self.volume = max(0.0, min(1.0, float(valor)))
-        self._fila.put({"acao": "volume", "valor": self.volume})
+        self._fila.put({"acao": "volume", "valor": self.volume}, -1)
 
     def set_velocidade(self, valor: int):
         self.velocidade = int(valor)
-        self._fila.put({"acao": "rate", "valor": self.velocidade})
+        self._fila.put({"acao": "rate", "valor": self.velocidade}, -1)
 
     def bip(self, freq: int = 440, ms: int = 120):
         """Bipe curto (winsound, Windows)."""
@@ -505,8 +695,12 @@ class Locutor:
         except Exception:
             pass
 
+    def limpar_falas(self) -> int:
+        """Descarta falas pendentes (controles permanecem)."""
+        return self._fila.limpar_falas()
+
     def parar(self):
-        self._fila.put({"acao": "parar"})
+        self._fila.put({"acao": "parar"}, -1)
 
     def aguardar_pronto(self, timeout: float = 4.0) -> bool:
         """Espera o motor da thread ficar pronto (status confiável)."""
@@ -515,7 +709,7 @@ class Locutor:
     def sincronizar(self, timeout: float = 30.0) -> bool:
         """Bloqueia até a fila esvaziar (útil p/ testes e desligamento)."""
         evento = threading.Event()
-        self._fila.put({"acao": "_sincronizar", "evento": evento})
+        self._fila.put({"acao": "_sincronizar", "evento": evento}, -1)
         return evento.wait(timeout)
 
     # ----- introspecção -----
@@ -530,7 +724,7 @@ class Locutor:
         Usado depois de instalar/remover um modelo Piper em disco.
         """
         self._vozes = listar_vozes()
-        self._fila.put({"acao": "relistar"})
+        self._fila.put({"acao": "relistar"}, -1)
         return list(self._vozes)
 
     def status(self) -> Dict:

@@ -321,25 +321,33 @@ async def api_som_testar_vai():
 # ----- vozes neurais offline (Piper) -----
 @app.get("/api/vozes")
 async def api_vozes():
-    """Modelos neurais disponíveis para baixar + os já instalados."""
-    return estado.vozes_info()
+    """Modelos neurais disponíveis para baixar + os já instalados.
+
+    ``dir_vozes()`` pode semear ~60 MB na 1ª execução — vai para worker, nunca
+    para o event loop (o painel continua responsivo).
+    """
+    return await asyncio.to_thread(estado.vozes_info)
 
 
 @app.post("/api/vozes/instalar")
 async def api_instalar_voz(modelo: str = Query("pt_BR-faber-medium")):
     """Baixa um modelo neural (Piper) para dados/vozes e passa a usá-lo."""
     try:
-        return await estado.instalar_voz_neural(modelo)
+        resultado = await asyncio.to_thread(estado.instalar_voz_neural, modelo)
     except ValueError as e:
         return {"ok": False, "erro": str(e)}
+    estado.publicar("som", {"msg": f"voz neural instalada: {resultado['modelo']}"})
+    return resultado
 
 
 @app.delete("/api/vozes/{modelo}")
 async def api_remover_voz(modelo: str):
     try:
-        return estado.remover_voz_neural(modelo)
+        resultado = await asyncio.to_thread(estado.remover_voz_neural, modelo)
     except ValueError as e:
         return {"ok": False, "erro": str(e)}
+    estado.publicar("som", {"msg": f"voz neural removida: {resultado['modelo']}"})
+    return resultado
 
 
 @app.post("/api/som/falar")

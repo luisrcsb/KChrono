@@ -302,11 +302,14 @@ class MotorCorrida:
                       ordenar_por_media: bool = False) -> List[LinhaClassificação]:
         itens = list(self._pilotos.values())
         n = max(1, int(media_n or 0))
-        # melhor média de N voltas consecutivas (para cada piloto)
+        # melhor média de N voltas consecutivas (para cada piloto).
+        # Só calcula quando alguém realmente usa: a classificação normal é chamada
+        # a cada passing/snapshot e esse cálculo cresce com o histórico.
         medias_n: Dict[int, Optional[Tuple[float, int]]] = {}
-        for e in itens:
-            medias_n[e.piloto_id] = self.melhor_media_consecutiva(
-                [v.tempo_us for v in e.voltas], n)
+        if media_n or ordenar_por_media:
+            for e in itens:
+                medias_n[e.piloto_id] = self.melhor_media_consecutiva(
+                    [v.tempo_us for v in e.voltas], n)
 
         if ordenar_por_media:
             # ranking pela média de N voltas consecutivas: quem já tem a janela

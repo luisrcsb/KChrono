@@ -1,10 +1,10 @@
 {
-  "versao": "1.2.19",
+  "versao": "1.2.20",
   "canal": "estavel",
   "url_base": "",
-  "notas": "Versão 1.2.19 — C38 anuncia posicoes na corrida durante a sessao pelo intervalo configurado",
+  "notas": "Versão 1.2.20 — bipes instantâneos em worker único, fila TTS priorizada, classificação mais leve e vozes neurais com download confiável",
   "arquivos": {
-    "windows": "KChrono-Setup-1-2-19.exe",
-    "linux": "KChrono-1.2.19-x86_64.AppImage"
+    "windows": "KChrono-Setup-1-2-20.exe",
+    "linux": "KChrono-1.2.20-x86_64.AppImage"
   }
 }

@@ -5,29 +5,115 @@ editadas no Admin e persistidas em config.json pelo estado.
 """
 from __future__ import annotations
 
+import itertools
 import logging
 import os
 import threading
-from typing import Dict, List, Optional
+import time
+from collections import deque
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from nucleo.voz import Locutor
 
 log = logging.getLogger("kchrono.som")
 
+#: Máximo de itens pendentes por fila. Passagens muito rápidas são agrupadas
+#: (coalescidas) para não acumular trabalho nem travar o event loop.
+_MAX_BIPS_PENDENTES = 200
+_COUNT_FALHAS_BIP = 3
+
+Tom = Tuple[int, int]  # (frequência Hz, duração ms); frequência 0 = pausa
+
+
+class _BipWorker:
+    """Worker único e serial para TODOS os bipes do KChrono.
+
+    Um ``winsound.Beep`` por thread (como era feito para passagem/líder/menor
+    volta) sobrepunha sons e criava dezenas de threads em picos de tráfego.
+    Aqui há uma única thread, com duas filas:
+
+    * ``urgente`` — passagem e líder (feedback instantâneo do carro);
+    * ``normal`` — contagem, largada, menor volta e finalização.
+
+    A fila urgente tem prioridade; padrões longos da fila normal são
+    interrompidos entre tons para que um bip de passagem nunca espere mais do
+    que o tom atual (no máximo ~55 ms).
+    """
+
+    def __init__(self):
+        self._urgente: deque = deque()
+        self._normal: deque = deque()
+        self._cond = threading.Condition()
+        self._seq = itertools.count()
+        self._thread: Optional[threading.Thread] = None
+        self._falhas = 0
+
+    def agendar(self, tons: Sequence[Tom], *, urgente: bool = False,
+                chave: Optional[str] = None):
+        if not tons:
+            return
+        item = (next(self._seq), tuple(tons), chave)
+        with self._cond:
+            fila = self._urgente if urgente else self._normal
+            # Padrões longos com a MESMA chave (ex.: menor volta repetida)
+            # substituem o pendente. Bipes de passagem/líder NÃO usam chave:
+            # nenhum feedback de carro pode ser descartado.
+            if chave:
+                for i in range(len(fila) - 1, -1, -1):
+                    if fila[i][2] == chave:
+                        del fila[i]
+            fila.append(item)
+            while len(fila) > _MAX_BIPS_PENDENTES:
+                fila.popleft()
+            self._cond.notify()
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(
+                    target=self._loop, daemon=True, name="kchrono-bips")
+                self._thread.start()
+
+    def _proximo(self) -> Tuple[bool, Tuple[Tom, ...]]:
+        with self._cond:
+            while not self._urgente and not self._normal:
+                self._cond.wait()
+            if self._urgente:
+                _seq, tons, _chave = self._urgente.popleft()
+                return True, tons
+            _seq, tons, _chave = self._normal.popleft()
+            return False, tons
+
+    def _loop(self):
+        while True:
+            urgente, tons = self._proximo()
+            for freq, ms in tons:
+                if freq <= 0:
+                    time.sleep(max(0, int(ms)) / 1000.0)
+                    continue
+                if not urgente:
+                    # Chegou feedback de passagem: libera o padrão longo agora.
+                    with self._cond:
+                        if self._urgente:
+                            break
+                try:
+                    import winsound
+                    winsound.Beep(int(freq), int(ms))
+                except Exception as e:
+                    self._falhas += 1
+                    if self._falhas <= _COUNT_FALHAS_BIP:
+                        log.warning("bip %sHz/%sms falhou: %s", freq, ms, e)
+
+
+_worker_bips = _BipWorker()
+
+
+def agendar_bip(tons: Sequence[Tom], *, urgente: bool = False,
+                chave: Optional[str] = None):
+    """Enfileira um padrão de bips sem bloquear quem chamou."""
+    _worker_bips.agendar(tons, urgente=urgente, chave=chave)
+
 
 def _beep_async(freq: int, ms: int):
-    """Bipe não bloqueante.
-
-    ``winsound.Beep`` é síncrono (bloquearia o event loop e atrasaria a linha
-    do tempo da largada) — por isso roda numa thread daemon.
-    """
-    def _run():
-        try:
-            import winsound
-            winsound.Beep(int(freq), int(ms))
-        except Exception:
-            pass
-    threading.Thread(target=_run, daemon=True).start()
+    """Compatibilidade: um bip curto não bloqueante (fila normal)."""
+    agendar_bip(((int(freq), int(ms)),))
 
 #: Frases faladas (placeholders {nome}, {tempo}, {n} são preenchidos na chamada)
 FRASES_TTS = {
@@ -129,6 +215,15 @@ ROTULOS = [
 #: Valores de exemplo usados na pré-escuta de frases com placeholders.
 EXEMPLOS = {"{n}": "3", "{nome}": "Piloto", "{tempo}": "9,12",
             "{numero}": "5", "{lista}": "1º Piloto A, 2º Piloto B, 3º Piloto C"}
+
+#: Falas informativas ficam atrás do feedback de volta/recorde no locutor.
+#: Se a fila acumular, a mais antiga é descartada (informação já obsoleta).
+FALAS_INFORMATIVAS = {
+    "posicoes", "estimativa_chegada", "intervalo_atras",
+    "estimativa_melhorada", "resultado_pessoal_melhorado",
+    "primeira_posicao", "melhor_volta", "melhor_volta_corrida",
+    "melhor_volta_pessoal", "melhor_tempo_pessoal", "recorde_pista_evento",
+}
 
 #: Opções de locução automática (intervalos/eventos), editadas no Admin.
 OPCOES_SOM_PADRAO = {
@@ -246,11 +341,12 @@ class ModuloSom:
             return
         if self.habilitados.get(chave, True) is False:
             return
+        urgente = chave not in FALAS_INFORMATIVAS
         caminho = self.audios.get(chave)
         if caminho and os.path.isfile(caminho):
-            self.locutor.tocar_audio(caminho)
+            self.locutor.tocar_audio(caminho, urgente=urgente)
             return
-        self.locutor.falar(self.texto(chave, **kwargs))
+        self.locutor.falar(self.texto(chave, **kwargs), urgente=urgente)
 
     def ouvir(self, texto: str, chave: Optional[str] = None) -> bool:
         """Pré-escuta (Admin): toca o áudio da frase ou fala o texto."""
@@ -268,16 +364,16 @@ class ModuloSom:
         """Bip curto e agudo para cada passagem (padrão: 880Hz, 60ms)."""
         if not self.habilitado("passagem"):
             return
-        _beep_async(880, 60)  # agudo, curto
+        # Prioridade máxima: é o feedback imediato da passagem do carro.
+        # Sem chave de coalescência — cada passagem deve gerar seu bip.
+        agendar_bip(((880, 60),), urgente=True)
 
     def bip_lider(self):
         """Bip especial do líder: alto-baixo-alto rápido (3 tons)."""
         if not self.habilitado("lider"):
             return
-        # Alto (1200Hz) - Baixo (600Hz) - Alto (1200Hz)
-        _beep_async(1200, 55)
-        _beep_async(600, 55)
-        _beep_async(1200, 55)
+        # Alto (1200Hz) - Baixo (600Hz) - Alto (1200Hz), como um único padrão.
+        agendar_bip(((1200, 55), (600, 55), (1200, 55)), urgente=True)
 
     def bip_menor_volta(self):
         """Bip para marcar a menor volta: 7 bipes super curtos e agudos, subindo e descendo o tom."""
@@ -287,14 +383,10 @@ class ModuloSom:
 
     def _padrao_menor_volta(self):
         # Padrão: 7 bipes com frequências alternando agudo/grave, 30ms cada
-        # (1500/800/1500/700/1500/600/1500 Hz) — sem gate, usado pelos testes
-        _beep_async(1500, 30)  # 1º - agudo
-        _beep_async(800, 30)   # 2º - grave
-        _beep_async(1500, 30)  # 3º - agudo
-        _beep_async(700, 30)   # 4º - médio-grave
-        _beep_async(1500, 30)  # 5º - agudo
-        _beep_async(600, 30)   # 6º - grave
-        _beep_async(1500, 30)  # 7º - agudo (fechamento)
+        # (1500/800/1500/700/1500/600/1500 Hz) — sem gate, usado pelos testes.
+        agendar_bip(((1500, 30), (800, 30), (1500, 30), (700, 30),
+                     (1500, 30), (600, 30), (1500, 30)),
+                    chave="menor_volta")
 
     def testar_bip_menor_volta(self):
         """Pré-escuta do bip de menor volta (Admin) — toca mesmo desligado."""
@@ -305,16 +397,16 @@ class ModuloSom:
         """Bip de cada luz/numero da contagem (600Hz, 80ms)."""
         if not self.habilitado("bip_luz"):
             return
-        _beep_async(600, 80)
+        agendar_bip(((600, 80),), chave="bip_luz")
 
     def testar_bip_luz(self):
         """Pré-escuta do bipe da luz da contagem (Admin) — toca mesmo desligado."""
-        _beep_async(600, 80)
+        agendar_bip(((600, 80),), urgente=True)
         return True
 
     def testar_bip_vai(self):
         """Pré-escuta do bipe do verde (Admin) — toca mesmo desligado."""
-        _beep_async(1200, 900)
+        agendar_bip(((1200, 900),), urgente=True)
         return True
 
     def testar_som_passagem(self):
@@ -346,7 +438,7 @@ class ModuloSom:
         """Bip forte no verde — sinal sonoro da largada (sem locução)."""
         if not self.habilitado("bip_vai"):
             return
-        _beep_async(1200, 900)
+        agendar_bip(((1200, 900),), urgente=True, chave="bip_vai")
 
     def iniciada(self, tipo: str):
         # Na corrida NÃO falamos "Corrida iniciada. Boa sorte a todos!":
@@ -376,20 +468,18 @@ class ModuloSom:
 
     def _beep_pattern(self, long_freq: int = 500, long_ms: int = 500,
                       short_freq: int = 1200, short_ms: int = 100, n: int = 5):
-        """Toca o padrão em sequência, preservando a cadência dos bips.
+        """Fila 1 bip longo + N curtos no mesmo worker dos demais bipes.
 
-        Antes cada bip era colocado em uma thread independente ao mesmo tempo.
-        No Windows isso fazia os sons se sobreporem (ou alguns serem perdidos),
-        especialmente quando ``finalizada()`` era chamada em uma thread daemon.
-        Um único worker mantém a ordem: 1 bip longo, seguido de N bips curtos.
+        Mantém a cadência sem criar outra thread e sem sobrepor sons. Um bip de
+        passagem (fila urgente) pode interromper o padrão entre tons.
         """
-        def _executar():
-            self._beep(long_freq, long_ms)
-            for _ in range(max(0, int(n))):
-                self._beep(short_freq, short_ms)
-                threading.Event().wait(0.08)
-
-        threading.Thread(target=_executar, daemon=True, name="kchrono-bips-final").start()
+        tons: List[Tom] = [(int(long_freq), int(long_ms))]
+        for _ in range(max(0, int(n))):
+            tons.append((int(short_freq), int(short_ms)))
+            tons.append((0, 80))  # pausa de 80 ms preservada do padrão antigo
+        if len(tons) > 1 and tons[-1] == (0, 80):
+            tons.pop()
+        agendar_bip(tons, chave="finalizacao")
 
     def bip_finalizacao(self):
         """Bip de finalização da sessão (1 longo + 5 curtos) — chamável isoladamente."""
